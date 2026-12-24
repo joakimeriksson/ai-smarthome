@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>pending</title>
+<pre id="out">pending</pre>
+<script type="module">
+const out = document.getElementById('out')
+const log = (s) => { out.textContent += '\n' + s; document.title = s }
+try {
+  const kinds = new URLSearchParams(location.search).get('kinds')?.split(',') ?? ['fm']
+  const results = []
+  for (const k of kinds) {
+    const ctx = new OfflineAudioContext(2, 48000, 48000)
+    // processorOptions.messages (a wasm-shell feature) plays the notes before the first quantum.
+    await ctx.audioWorklet.addModule(`/js/wasm/${k}-processor.js`)
+    const names = { fm: 'fm-synth-processor', va: 'va-synth-processor', ws: 'ws-synth-processor', pm: 'pm-synth-processor', sid: 'sid-synth-processor', drum: 'drum-machine-processor', minipops: 'minipops-processor', synthex: 'synthex-voice' }
+    const msgs = k === 'drum' ? [{ type: 'trigger', channel: 0, velocity: 1 }]
+      : k === 'minipops' ? [{ type: 'trigger', voice: 0, velocity: 1 }]
+      : k === 'synthex' ? [{ type: 'noteOn', note: 57, velocity: 1 }]
+      : [[0, 60], [1, 64], [2, 67]].map(([v, n]) => ({ type: 'noteOn', voice: v, note: n, velocity: 100 }))
+    const node = new AudioWorkletNode(ctx, names[k], { numberOfOutputs: 1, outputChannelCount: [2], processorOptions: { messages: msgs } })
+    node.connect(ctx.destination)
+    const errs = []
+    node.port.onmessage = (e) => { if (e.data?.type === 'wasmError') errs.push(e.data.message) }
+    const buf = await ctx.startRendering()
+    const d = buf.getChannelData(0)
+    let s = 0, p = 0
+    for (const x of d) { s += x * x; p = Math.max(p, Math.abs(x)) }
+    results.push(`${k}: rms ${Math.sqrt(s / d.length).toFixed(4)} peak ${p.toFixed(3)}${errs.length ? ' ERR ' + errs.join(';') : ''}`)
+  }
+  log('DONE ' + results.join(' | '))
+} catch (e) { log('FAIL ' + e.message) }
+</script>

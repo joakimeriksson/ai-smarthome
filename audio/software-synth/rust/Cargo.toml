@@ -1,0 +1,23 @@
+# Rust/WASM engines for the web synths. Each synth is a cdylib that the
+# worklet shell in ../js/wasm/ loads; the JS processors in ../js/ stay the
+# reference they are tested against sample for sample (see README.md).
+[workspace]
+resolver = "2"
+members = ["crates/*", "synths/*"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"

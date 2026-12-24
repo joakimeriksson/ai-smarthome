@@ -8,6 +8,10 @@
 // so they can all be hosted here unchanged. Synthex is wrapped through its
 // own engine API. Nothing in the standalone pages is modified — the studio
 // only loads copies of their processors (see scripts/sync-worklets.mjs).
+//
+// What runs in the worklets is the Rust/WASM port of each engine (rust/ at
+// the repo's software-synth root), behind the same processor names and
+// protocol; see ENGINE below.
 
 import { Synth, factoryDefault, PRESETS, type Patch } from '@synthex/engine'
 
@@ -114,15 +118,19 @@ export interface Instrument {
 // Worklet-backed instruments (VA / WS / SID / FM / PM)
 // ---------------------------------------------------------------------------
 
-const PROCESSOR_FILE: Record<string, string> = {
-  va: 'va-processor.js',
-  ws: 'ws-processor.js',
-  sid: 'sid-processor.js',
-  fm: 'fm-processor.js',
-  pm: 'pm-processor.js',
-  drum: 'drum-processor.js',
-  minipops: 'minipops-processor.js',
-}
+/**
+ * Which engine the worklets run. The default is the Rust/WASM engines in
+ * worklets/wasm/ (rust/ in the repo; each registers the same processor name
+ * and speaks the same protocol as its JavaScript reference, and is tested
+ * against it sample for sample). `?engine=js` in the URL plays the
+ * JavaScript references instead, for A/B listening and debugging.
+ */
+export const ENGINE: 'wasm' | 'js' =
+  typeof location !== 'undefined' && new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm'
+
+const PROCESSOR_FILE: Record<string, string> = Object.fromEntries(
+  ['va', 'ws', 'sid', 'fm', 'pm', 'drum', 'minipops'].map(k =>
+    [k, ENGINE === 'wasm' ? `wasm/${k}-processor.js` : `${k}-processor.js`]))
 
 const PROCESSOR_NAME: Record<string, string> = {
   va: 'va-synth-processor',
@@ -337,13 +345,15 @@ class SynthexInstrument implements Instrument {
   static async create(ctx: AudioContext): Promise<SynthexInstrument> {
     // The engine feeds this node; the studio connects it onward to the strip.
     const bus = new GainNode(ctx, { gain: 1 })
-    // Same prebuilt worklet the standalone app uses, copied next to the
-    // vanilla processors by the engine's build-worklet script.
+    // The Rust/WASM voice (registers 'synthex-voice' like the TypeScript
+    // worklet the standalone app uses, which ?engine=js loads instead).
     const synth = new Synth({
       context: ctx,
       destination: bus,
       polyphony: 8,
-      workletUrl: `${import.meta.env.BASE_URL}worklets/synthex-voice-processor.js`,
+      workletUrl: ENGINE === 'wasm'
+        ? `${import.meta.env.BASE_URL}worklets/wasm/synthex-processor.js`
+        : `${import.meta.env.BASE_URL}worklets/synthex-voice-processor.js`,
     })
     await synth.init()
     // Boot on the iconic Laser Harp, like the standalone app does.

@@ -1,0 +1,12 @@
+[package]
+name = "ws"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+host = { path = "../../crates/host" }
+dsp = { path = "../../crates/dsp" }

@@ -68,6 +68,9 @@ const FILES: Partial<Record<InstrumentKind, [string, string]>> = {
   minipops: ['minipops-processor.js', 'minipops-processor'],
 }
 const POLYPHONY: Partial<Record<InstrumentKind, number>> = { va: 8, ws: 8, sid: 3, fm: 8, pm: 8 }
+/** `--engine js` renders the JavaScript references; the default is the Rust/WASM engines the studio plays. */
+const ENGINE = arg('--engine', 'wasm') === 'js' ? 'js' : 'wasm'
+const processorPath = (file: string): string => resolve(JS, ENGINE === 'wasm' ? `wasm/${file}` : file)
 
 // ── Effect chains: fx-processor.js, offline ───────────────────────────────
 
@@ -258,7 +261,7 @@ export async function renderProject(p: Project, loops: number) {
   for (const k of new Set(p.tracks.map(t => t.kind))) {
     const f = FILES[k]
     if (!f) throw new Error(`no offline processor for ${k}`)
-    if (!registry[f[1]]) await import(resolve(JS, f[0]))
+    if (!registry[f[1]]) await import(processorPath(f[0]))
   }
   const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a)
   let song = 16

@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>pending</title>
+<script type="module">
+const ctx = new AudioContext()
+await ctx.audioWorklet.addModule('./clock-probe.js')
+const node = new AudioWorkletNode(ctx, 'clock-probe'); node.connect(ctx.destination)
+await ctx.resume()
+const res = []
+node.port.onmessage = (e) => { res.push(e.data); if (res.length < 5) setTimeout(() => node.port.postMessage(1), 37) ; else document.title = 'DONE ' + JSON.stringify(res.map(r => ({ msgMinusLast: +(r.atMessage - r.lastProcessStart).toFixed(6), nextMinusMsg: +(r.nextProcess - r.atMessage).toFixed(6), q: +r.quantum.toFixed(6) }))) }
+setTimeout(() => node.port.postMessage(1), 200)
+setTimeout(() => { if (!document.title.startsWith('DONE')) document.title = 'FAIL state ' + ctx.state + ' n=' + res.length }, 6000)
+</script>

@@ -92,6 +92,11 @@ const worklets = [
   'studio/fx/fx-dsp.js',
   'studio/synths/sid.json',
   'js/dsp-lib.js',
+  // The studio's engines are the Rust/WASM ones (rust/build.mjs → js/wasm/,
+  // copied by sync-worklets). Missing, every track is silent.
+  'studio/worklets/wasm/wasm-shell.js',
+  ...['fm', 'va', 'ws', 'pm', 'sid', 'drum', 'minipops', 'synthex'].flatMap(k =>
+    [`studio/worklets/wasm/${k}-processor.js`, `studio/worklets/wasm/${k}.wasm.js`]),
 ]
 for (const w of worklets) {
   if (!existsSync(resolve(OUT, w))) problems.push(`missing ${w}`)

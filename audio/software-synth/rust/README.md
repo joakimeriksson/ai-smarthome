@@ -32,6 +32,17 @@ main thread ──postMessage──▶ js/wasm/<kind>-processor.js   (registers 
 process() ── sx_process(n, currentTime) ── copy sx_out_l/sx_out_r ── outbox lines → postMessage
 ```
 
+When an engine traps (a Rust panic is a WebAssembly `unreachable`), the
+shell starts it fresh and replays the state messages since the last
+preset (not the one that trapped), so the track keeps its sound and loses
+only the notes that were sounding; it posts `{type:'wasmError', restarted}`
+and gives up after 3 traps within 2 s. A message JSON cannot carry is
+dropped with a report. NaN and ±Infinity cross as `NaN`/`Infinity` tokens
+(plain JSON would turn them into `null`). The studio warns on the console
+about either report, and falls back to an engine's JavaScript reference if
+its WASM module does not load (`instruments.ts`). `tests/shell.mjs` covers
+all of it.
+
 The module is embedded as an ES-module import because an
 AudioWorkletGlobalScope has neither `fetch()` nor `atob()`; that keeps each
 engine a single `addModule()` like the JavaScript ones. Messages arrive as
@@ -62,14 +73,17 @@ ARP 2600 and Mini Pops engines on the JieLi chip), FM1-dock and KLING-KLANG
 
 ```sh
 node rust/build.mjs            # cargo build → js/wasm/<kind>.wasm.js + <kind>-processor.js
-node rust/build.mjs --check    # fails if the committed modules are stale
+node rust/build.mjs --check    # fails if a committed module's source hash is stale (no cargo needed)
+node rust/tests/shell.mjs      # the shell: trap restart, non-finite numbers, bad messages
 node rust/tests/parity.mjs     # every engine vs its reference, every preset (--verbose, --quick)
 node rust/tests/bench.mjs      # % of real time, JS vs WASM
 cd rust && cargo test          # unit tests of the shared crates
 ```
 
 The generated `js/wasm/*` are committed, so the studio and the demo site
-build without a Rust toolchain. Building needs rustup's stable toolchain with
+build without a Rust toolchain. Each payload is stamped with a hash of the
+Rust sources it was built from, which is what `--check` compares: the same
+answer on any machine and compiler, where rebuilt bytes would differ. Building needs rustup's stable toolchain with
 the `wasm32-unknown-unknown` target. On this machine its `rust-lld` cannot
 find `libLLVM.dylib` (it looks beside itself, the library is in the
 toolchain's `lib/`); `build.mjs` points `DYLD_FALLBACK_LIBRARY_PATH` there
@@ -115,6 +129,12 @@ first; fix the JS, then the Rust):
   (`wave6581__ST` … `wave8580_PST`) to the single value 8075, so a
   combined waveform (e.g. pulse+triangle) outputs a fixed level instead of
   the 6581/8580's combined wave.
+
+A port message is handled with `currentTime` already at the next
+quantum's start (measured in Chrome: `rust/tests/browser/clock.html`
+through `browser-check.mjs --page clock.html`), so Mini Pops computing a
+`play` message's start delay at the top of the next `process()` lands on the
+same frame as the JavaScript reading it in the handler.
 
 ## Adding or changing an engine
 

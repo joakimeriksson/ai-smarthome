@@ -45,7 +45,7 @@ async function main() {
   }
   await mkdir(resolve(DEST, 'wasm'), { recursive: true })
   for (const name of wasm) await copyFile(resolve(SRC, 'wasm', name), resolve(DEST, 'wasm', name))
-  console.log(`[sync-worklets] copied ${names.length} JS files + ${wasm.length} WASM-engine files → public/worklets/`)
+  console.info(`[sync-worklets] copied ${names.length} JS files + ${wasm.length} WASM-engine files → public/worklets/`)
 }
 
 await main()

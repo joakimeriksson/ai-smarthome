@@ -139,12 +139,29 @@ pub struct Msg<'a> {
 }
 
 impl<'a> Msg<'a> {
-    pub fn num(self, key: &str, v: f64) -> Self {
-        if self.ok {
+    /// Room for `n` more bytes plus the closing `}\n`, else the message is
+    /// abandoned (truncated back to its start and counted), so a long field
+    /// can never make the buffer grow inside `process()`.
+    fn reserve(&mut self, n: usize) -> bool {
+        if self.ok && self.out.buf.capacity() - self.out.buf.len() < n + 2 {
+            self.out.buf.truncate(self.start);
+            self.out.dropped = self.out.dropped.wrapping_add(1);
+            self.ok = false;
+        }
+        self.ok
+    }
+    fn key(&mut self, key: &str) {
+        let b = &mut self.out.buf;
+        b.push_str(",\"");
+        b.push_str(key);
+        b.push_str("\":");
+    }
+    pub fn num(mut self, key: &str, v: f64) -> Self {
+        // An f64's Display is at most ~330 characters (subnormals); a JS
+        // number in JSON never needs more than 25, but reserve for the worst.
+        if self.reserve(key.len() + 4 + 340) {
+            self.key(key);
             let b = &mut self.out.buf;
-            b.push_str(",\"");
-            b.push_str(key);
-            b.push_str("\":");
             if v.is_finite() {
                 if v == v.trunc() && v.abs() < 9e15 {
                     let _ = write!(b, "{}", v as i64);
@@ -157,12 +174,12 @@ impl<'a> Msg<'a> {
         }
         self
     }
-    pub fn str(self, key: &str, v: &str) -> Self {
-        if self.ok {
+    pub fn str(mut self, key: &str, v: &str) -> Self {
+        // Worst case every char escapes to \u00XX (6 bytes per byte).
+        if self.reserve(key.len() + 6 + v.len() * 6) {
+            self.key(key);
             let b = &mut self.out.buf;
-            b.push_str(",\"");
-            b.push_str(key);
-            b.push_str("\":\"");
+            b.push('"');
             for c in v.chars() {
                 match c {
                     '"' => b.push_str("\\\""),
@@ -177,23 +194,16 @@ impl<'a> Msg<'a> {
         }
         self
     }
-    pub fn bool(self, key: &str, v: bool) -> Self {
-        if self.ok {
-            let b = &mut self.out.buf;
-            b.push_str(",\"");
-            b.push_str(key);
-            b.push_str("\":");
-            b.push_str(if v { "true" } else { "false" });
+    pub fn bool(mut self, key: &str, v: bool) -> Self {
+        if self.reserve(key.len() + 9) {
+            self.key(key);
+            self.out.buf.push_str(if v { "true" } else { "false" });
         }
         self
     }
     pub fn end(self) {
         if self.ok {
-            if self.out.buf.capacity() - self.out.buf.len() < 2 {
-                self.out.buf.truncate(self.start);
-                self.out.dropped = self.out.dropped.wrapping_add(1);
-                return;
-            }
+            // reserve() always kept room for these two bytes.
             self.out.buf.push_str("}\n");
         }
     }
@@ -335,6 +345,20 @@ mod tests {
         // Reference: splitmix64 with seed 0 → first output 0xE220A8397B1DCDAF.
         let mut r = Rng::new(0);
         assert_eq!(r.next_u64(), 0xE220_A839_7B1D_CDAF);
+    }
+    #[test]
+    fn outbox_never_grows() {
+        let mut o = Outbox::new();
+        let cap = o.buf.capacity();
+        let long = "x".repeat(20_000);
+        for i in 0..100 {
+            o.msg("big").str("s", &long[..(i * 300) % 20_000]).num("tiny", 5e-324).end();
+        }
+        assert_eq!(o.buf.capacity(), cap, "the outbox reallocated");
+        assert!(o.dropped > 0);
+        for line in std::str::from_utf8(o.as_bytes()).unwrap().lines() {
+            assert!(line.starts_with('{') && line.ends_with('}'), "a truncated message leaked: {}", &line[..line.len().min(40)]);
+        }
     }
     #[test]
     fn outbox_counts_what_it_drops() {

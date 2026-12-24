@@ -152,8 +152,15 @@ impl fmt::Display for ParseError {
     }
 }
 
+/// Nesting deeper than this is refused rather than recursed into: the parser
+/// recurses, and a wasm stack overflow is a trap that would restart the engine.
+pub const MAX_DEPTH: usize = 64;
+
+/// Standard JSON, plus the bare tokens `NaN`, `Infinity` and `-Infinity` that
+/// the worklet shell writes for JavaScript numbers JSON cannot spell (so a
+/// non-finite parameter arrives as itself, not as `null`).
 pub fn parse(src: &[u8]) -> Result<Value, ParseError> {
-    let mut p = Parser { s: src, i: 0 };
+    let mut p = Parser { s: src, i: 0, depth: 0 };
     p.ws();
     let v = p.value()?;
     p.ws();
@@ -166,6 +173,7 @@ pub fn parse(src: &[u8]) -> Result<Value, ParseError> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -193,11 +201,37 @@ impl<'a> Parser<'a> {
             Some(b't') => self.eat(b"true").map(|_| Value::Bool(true)),
             Some(b'f') => self.eat(b"false").map(|_| Value::Bool(false)),
             Some(b'n') => self.eat(b"null").map(|_| Value::Null),
+            Some(b'N') => self.eat(b"NaN").map(|_| Value::Num(f64::NAN)),
+            Some(b'I') => self.eat(b"Infinity").map(|_| Value::Num(f64::INFINITY)),
+            Some(b'-') if self.s[self.i..].starts_with(b"-Infinity") => {
+                self.i += 9;
+                Ok(Value::Num(f64::NEG_INFINITY))
+            }
             Some(_) => self.number(),
             None => Err(ParseError(self.i)),
         }
     }
+    fn enter(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            Err(ParseError(self.i))
+        } else {
+            Ok(())
+        }
+    }
     fn object(&mut self) -> Result<Value, ParseError> {
+        self.enter()?;
+        let v = self.object_body();
+        self.depth -= 1;
+        v
+    }
+    fn array(&mut self) -> Result<Value, ParseError> {
+        self.enter()?;
+        let v = self.array_body();
+        self.depth -= 1;
+        v
+    }
+    fn object_body(&mut self) -> Result<Value, ParseError> {
         self.i += 1;
         let mut fields = Vec::new();
         self.ws();
@@ -227,7 +261,7 @@ impl<'a> Parser<'a> {
             }
         }
     }
-    fn array(&mut self) -> Result<Value, ParseError> {
+    fn array_body(&mut self) -> Result<Value, ParseError> {
         self.i += 1;
         let mut items = Vec::new();
         self.ws();
@@ -324,6 +358,21 @@ mod tests {
         assert!(v.get("a").idx(2).get("x").is_null());
         assert_eq!(v.get("s").as_str(), Some("é\n"));
         assert!(v.get("missing").is_null());
+    }
+    #[test]
+    fn non_finite_tokens() {
+        let v = parse(br#"{"a":NaN,"b":Infinity,"c":-Infinity,"d":-1.5}"#).unwrap();
+        assert!(v.get("a").num().is_nan());
+        assert_eq!(v.get("b").num(), f64::INFINITY);
+        assert_eq!(v.get("c").num(), f64::NEG_INFINITY);
+        assert_eq!(v.get("d").num(), -1.5);
+    }
+    #[test]
+    fn refuses_deep_nesting_instead_of_overflowing() {
+        let deep = "[".repeat(10_000) + &"]".repeat(10_000);
+        assert!(parse(deep.as_bytes()).is_err());
+        let ok = "[".repeat(MAX_DEPTH) + &"]".repeat(MAX_DEPTH);
+        assert!(parse(ok.as_bytes()).is_ok());
     }
     #[test]
     fn numbers_round_trip_exactly() {

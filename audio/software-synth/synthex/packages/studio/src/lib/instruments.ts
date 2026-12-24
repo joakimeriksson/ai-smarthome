@@ -128,9 +128,7 @@ export interface Instrument {
 export const ENGINE: 'wasm' | 'js' =
   typeof location !== 'undefined' && new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm'
 
-const PROCESSOR_FILE: Record<string, string> = Object.fromEntries(
-  ['va', 'ws', 'sid', 'fm', 'pm', 'drum', 'minipops'].map(k =>
-    [k, ENGINE === 'wasm' ? `wasm/${k}-processor.js` : `${k}-processor.js`]))
+const WORKLET_KINDS = new Set(['va', 'ws', 'sid', 'fm', 'pm', 'drum', 'minipops'])
 
 const PROCESSOR_NAME: Record<string, string> = {
   va: 'va-synth-processor',
@@ -143,18 +141,59 @@ const PROCESSOR_NAME: Record<string, string> = {
 }
 
 // One addModule() per processor per context — repeated calls would throw.
-const loadedModules = new WeakMap<BaseAudioContext, Set<string>>()
+// The promise is kept so parallel preloads of one kind share a single load.
+const loadedModules = new WeakMap<BaseAudioContext, Map<string, Promise<void>>>()
 
 async function ensureModule(ctx: AudioContext, kind: InstrumentKind): Promise<void> {
+  if (!WORKLET_KINDS.has(kind)) return
   let loaded = loadedModules.get(ctx)
   if (!loaded) {
-    loaded = new Set()
+    loaded = new Map()
     loadedModules.set(ctx, loaded)
   }
-  const file = PROCESSOR_FILE[kind]
-  if (!file || loaded.has(file)) return
-  await ctx.audioWorklet.addModule(`worklets/${file}`)
-  loaded.add(file)
+  let p = loaded.get(kind)
+  if (!p) {
+    p = loadWorklet(ctx, kind)
+    loaded.set(kind, p)
+  }
+  await p
+}
+
+/**
+ * The WASM engine, or the JavaScript reference if it will not load (a
+ * checkout without js/wasm/, a stale copy, a browser without WebAssembly):
+ * both register the same processor name, so the track plays either way
+ * instead of falling silent. Said once on the console, so it is noticed.
+ */
+async function loadWorklet(ctx: AudioContext, kind: InstrumentKind): Promise<void> {
+  if (ENGINE === 'wasm') {
+    try {
+      await ctx.audioWorklet.addModule(`worklets/wasm/${kind}-processor.js`)
+      return
+    } catch (err) {
+      console.warn(`[studio] ${kind}: the WASM engine did not load (${String(err)}); playing the JavaScript reference`)
+    }
+  }
+  await ctx.audioWorklet.addModule(`worklets/${kind}-processor.js`)
+}
+
+/**
+ * The WASM shell posts `wasmError` when an engine trapped (it restarts the
+ * engine with the track's state unless that keeps happening) and
+ * `wasmOverflow` when its bounded outbox had to drop messages. Neither should
+ * pass silently.
+ */
+function watchEngine(node: AudioWorkletNode, kind: string): void {
+  node.port.addEventListener('message', (e: MessageEvent) => {
+    const m = e.data as { type?: string; message?: string; restarted?: boolean; dropped?: number } | null
+    if (m?.type === 'wasmError') {
+      console.warn(`[studio] ${kind}: engine error${m.restarted ? ' (restarted with the track\'s sound)' : ' (stopped)'}: ${m.message}`)
+    } else if (m?.type === 'wasmOverflow') {
+      console.warn(`[studio] ${kind}: engine dropped ${m.dropped} messages to the main thread (outbox full)`)
+    }
+  })
+  node.port.start()
+  node.onprocessorerror = () => console.warn(`[studio] ${kind}: the worklet processor failed`)
 }
 
 /**
@@ -179,6 +218,7 @@ class WorkletInstrument implements Instrument {
       numberOfOutputs: 1,
       outputChannelCount: [2],
     })
+    watchEngine(this.node, kind)
     this.output = this.node
     this.voiceNote = new Array<number | null>(polyphony).fill(null)
     this.voiceAge = new Array<number>(polyphony).fill(0)
@@ -271,6 +311,7 @@ class DrumInstrument implements Instrument {
       numberOfOutputs: 1,
       outputChannelCount: [2],
     })
+    watchEngine(this.node, 'drum')
     this.output = this.node
   }
 
@@ -346,16 +387,23 @@ class SynthexInstrument implements Instrument {
     // The engine feeds this node; the studio connects it onward to the strip.
     const bus = new GainNode(ctx, { gain: 1 })
     // The Rust/WASM voice (registers 'synthex-voice' like the TypeScript
-    // worklet the standalone app uses, which ?engine=js loads instead).
-    const synth = new Synth({
+    // worklet the standalone app uses, which ?engine=js loads instead, and
+    // which also stands in if the WASM module will not load).
+    const make = (file: string): Synth => new Synth({
       context: ctx,
       destination: bus,
       polyphony: 8,
-      workletUrl: ENGINE === 'wasm'
-        ? `${import.meta.env.BASE_URL}worklets/wasm/synthex-processor.js`
-        : `${import.meta.env.BASE_URL}worklets/synthex-voice-processor.js`,
+      workletUrl: `${import.meta.env.BASE_URL}worklets/${file}`,
     })
-    await synth.init()
+    let synth = make(ENGINE === 'wasm' ? 'wasm/synthex-processor.js' : 'synthex-voice-processor.js')
+    try {
+      await synth.init()
+    } catch (err) {
+      if (ENGINE !== 'wasm') throw err
+      console.warn(`[studio] synthex: the WASM engine did not load (${String(err)}); playing the TypeScript reference`)
+      synth = make('synthex-voice-processor.js')
+      await synth.init()
+    }
     // Boot on the iconic Laser Harp, like the standalone app does.
     const laser = PRESETS.find(s => s.address === 46)?.patch ?? factoryDefault()
     synth.setPatch(laser as Patch)

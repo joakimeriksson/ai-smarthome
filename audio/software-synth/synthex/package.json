@@ -18,7 +18,7 @@
     "compare": "node --experimental-transform-types tools/compare/run.ts",
     "capture": "node --experimental-transform-types tools/compare/capture.ts",
     "typecheck": "tsc -b && cd packages/app && svelte-check --tsconfig ./tsconfig.json && cd ../studio && svelte-check --tsconfig ./tsconfig.json",
-    "test:wasm": "node ../rust/build.mjs --check && node ../rust/tests/parity.mjs"
+    "test:wasm": "node ../rust/build.mjs --check && node ../rust/tests/shell.mjs && node ../rust/tests/parity.mjs"
   },
   "devDependencies": {
     "@julusian/midi": "^3.6.1",

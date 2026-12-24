@@ -220,6 +220,12 @@ impl VoiceCore {
 
     /// Dot-path parameter write, e.g. `filter.cutoff` or `modMatrix.lfo1ToCutoff`.
     pub fn set_param(&mut self, path: &str, value: Option<&Value>) {
+        // The whole typed patch is re-derived from the JSON tree rather than one
+        // field written: there is then a single place that applies the TS's
+        // coercions to every field, so a param edit and a whole-patch message can
+        // never disagree. Measured 2026-12-24: 3.2 us per message in Node (0.9 us
+        // of that is the JSON crossing every message pays), so a knob dragged
+        // across 8 voices at UI rate costs well under 0.1 % of a core.
         self.tree.set_path(path, value);
         self.patch = LayerPatch::from_value(&self.tree.0);
         if path == "glide.time" || path == "glide.mode" {

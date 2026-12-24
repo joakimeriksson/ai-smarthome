@@ -60,9 +60,36 @@ function utf8Decode(mem, ptr, len) {
   return s
 }
 
-// Typed arrays (sample data, tables) stringify as objects; send them as arrays.
+// JSON with JavaScript's numbers intact: typed arrays become arrays, BigInt
+// becomes a number, and NaN / ±Infinity (which JSON.stringify writes as null)
+// travel as bare NaN / Infinity / -Infinity tokens that host::json accepts.
+const NONFINITE = '\u0000nonfinite:'
 function replacer(_k, v) {
-  return ArrayBuffer.isView(v) ? Array.from(v) : v
+  if (ArrayBuffer.isView(v)) return Array.from(v, x => typeof x === 'bigint' ? Number(x) : x)
+  if (typeof v === 'number' && !Number.isFinite(v)) return NONFINITE + String(v)
+  if (typeof v === 'bigint') return Number(v)
+  return v
+}
+const NONFINITE_RE = /"\\u0000nonfinite:(NaN|Infinity|-Infinity)"/g
+function serialize(msg) {
+  const json = JSON.stringify(msg, replacer)
+  return json === undefined ? 'null' : json.replace(NONFINITE_RE, '$1')
+}
+
+// Messages that play notes rather than set state: not replayed after a restart.
+const EVENT_TYPES = new Set(['noteOn', 'noteOff', 'trigger', 'bend', 'pressure', 'lfoSync'])
+// A preset or patch replaces the whole sound: earlier state messages are moot.
+const RESET_TYPES = new Set(['preset', 'patch'])
+const MAX_RESTARTS = 3
+const RESTART_WINDOW_S = 2
+
+/**
+ * One state message's slot in the replay log: the last message per
+ * (type, parameter) is all a restart needs.
+ */
+function stateKey(msg) {
+  const sub = msg.param ?? msg.path ?? msg.tableType ?? msg.channel ?? msg.voice ?? ''
+  return `${msg.type}:${sub}`
 }
 
 /** Compile once per module, instantiate per node. */
@@ -72,20 +99,30 @@ export function defineWasmProcessor(name, base64, { stereo = true } = {}) {
   class WasmSynthProcessor extends AudioWorkletProcessor {
     constructor(options) {
       super(options)
-      this.inst = new WebAssembly.Instance(module, {})
-      this.ex = this.inst.exports
-      const seed = options?.processorOptions?.seed
-      const lo = seed !== undefined ? seed >>> 0 : (Math.random() * 4294967296) >>> 0
-      const hi = seed !== undefined ? 0 : (Math.random() * 4294967296) >>> 0
-      this.ex.sx_init(sampleRate, lo, hi)
+      this.seed = options?.processorOptions?.seed
       this.failed = false
       this.dropped = 0
-      this._bind()
+      this.state = new Map()         // replay log for a restart, see _restart()
+      this.restarts = []             // currentTime of recent restarts
+      this._instantiate()
       this.port.onmessage = (e) => this.deliver(e.data)
       // Messages to apply before the first quantum (a preset, a note): the
       // port's first message can arrive after rendering has started, and an
       // OfflineAudioContext may finish before it arrives at all.
       for (const m of options?.processorOptions?.messages ?? []) this.deliver(m)
+    }
+
+    _instantiate() {
+      this.inst = new WebAssembly.Instance(module, {})
+      // A plain copy of the exports (same functions, same memory): the export
+      // object itself is frozen, and tests inject a trap through this one.
+      this.ex = { ...this.inst.exports }
+      const s = this.seed
+      const lo = s !== undefined ? s >>> 0 : (Math.random() * 4294967296) >>> 0
+      const hi = s !== undefined ? 0 : (Math.random() * 4294967296) >>> 0
+      this.ex.sx_init(sampleRate, lo, hi)
+      this.dropped = 0
+      this._bind()
     }
 
     _bind() {
@@ -95,19 +132,39 @@ export function defineWasmProcessor(name, base64, { stereo = true } = {}) {
       this.outR = new Float32Array(this.buffer, this.ex.sx_out_r(), 4096)
     }
 
+    _send(json) {
+      // UTF-8 needs at most 3 bytes per UTF-16 unit.
+      const ptr = this.ex.sx_msg_buf(json.length * 3)
+      if (this.ex.memory.buffer !== this.buffer) this._bind()
+      const len = utf8Encode(json, this.u8, ptr)
+      const status = this.ex.sx_msg(len)
+      if (this.ex.memory.buffer !== this.buffer) this._bind()
+      return status
+    }
+
     deliver(msg) {
       if (this.failed) return
+      let json
       try {
-        const json = JSON.stringify(msg, replacer)
-        // UTF-8 needs at most 3 bytes per UTF-16 unit.
-        const ptr = this.ex.sx_msg_buf(json.length * 3)
-        if (this.ex.memory.buffer !== this.buffer) this._bind()
-        const len = utf8Encode(json, this.u8, ptr)
-        this.ex.sx_msg(len)
-        if (this.ex.memory.buffer !== this.buffer) this._bind()
+        json = serialize(msg)
+      } catch (err) {
+        // A message JSON cannot carry (a cycle): drop it, as a bad message to
+        // the JS processor would only have affected itself.
+        this._report(err, false)
+        return
+      }
+      try {
+        if (this._send(json) !== 0) this._report(new Error(`unparsable message ${json.slice(0, 80)}`), false)
+        else if (msg && typeof msg === 'object' && !EVENT_TYPES.has(msg.type)) {
+          if (RESET_TYPES.has(msg.type)) this.state.clear()
+          const key = stateKey(msg)
+          this.state.delete(key)
+          this.state.set(key, json)
+        }
         this._flush()
       } catch (err) {
-        this._fail(err)
+        // The engine trapped on this message: restart without it.
+        this._restart(err)
       }
     }
 
@@ -125,9 +182,36 @@ export function defineWasmProcessor(name, base64, { stereo = true } = {}) {
       for (const line of text.split('\n')) if (line) this.port.postMessage(JSON.parse(line))
     }
 
-    _fail(err) {
-      this.failed = true
-      this.port.postMessage({ type: 'wasmError', message: String(err && err.message || err) })
+    _report(err, restarted) {
+      this.port.postMessage({ type: 'wasmError', message: String((err && err.message) || err), restarted })
+    }
+
+    /**
+     * A trap (a Rust panic is `unreachable` under panic=abort) leaves the
+     * instance's memory in an unknown state, so the engine is started fresh
+     * and the state messages since the last preset are replayed: the track
+     * keeps its sound and only the notes that were sounding are lost. A
+     * message that trapped is not in the log, so it cannot trap again. More
+     * than MAX_RESTARTS within RESTART_WINDOW_S stops the engine for good.
+     */
+    _restart(err) {
+      const now = typeof currentTime === 'number' ? currentTime : 0
+      this.restarts = this.restarts.filter(t => now - t < RESTART_WINDOW_S)
+      this.restarts.push(now)
+      if (this.restarts.length > MAX_RESTARTS) {
+        this.failed = true
+        this._report(err, false)
+        return
+      }
+      this._report(err, true)
+      try {
+        this._instantiate()
+        for (const json of this.state.values()) this._send(json)
+        this.ex.sx_outbox_clear()
+      } catch (again) {
+        this.failed = true
+        this._report(again, false)
+      }
     }
 
     process(_inputs, outputs) {
@@ -143,7 +227,8 @@ export function defineWasmProcessor(name, base64, { stereo = true } = {}) {
         if (stereo && out.length > 1) out[1].set(this.outR.subarray(0, n))
         this._flush()
       } catch (err) {
-        this._fail(err)
+        for (const ch of out) ch.fill(0)
+        this._restart(err)
       }
       return true
     }
